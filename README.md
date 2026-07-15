@@ -2,11 +2,12 @@
 
 This repo contains a python script based on instructions from the app "Nada Print" and provides a from-scratch Python client that talks to the Zhuhai Jiuyin D21 printer directly on linux. 
 
-Code for this is entirely vibe-coded, as I had no interest reverse engineering an obfuscated chinese app for how to talk to this thing by hand. I provided the LLM the app, decompiler tools, and bluetooth HCI-Snoop captures from the app itself and let it do its thing. 
+Code for this is entirely vibe-coded, as I had no interest reverse engineering an obfuscated chinese app for how to talk to this thing by hand. I provided the LLM the app, decompiler tools, and bluetooth HCI-Snoop captures from the app itself and let it do its thing. At least some vibecoded python wont try to harvest your data :)
 
 ## TL;DR
 This tool requires a Linux OS
-You'll also need to grab the Bluetooth address of the D21 printer. I only have one so I cant say if the address varies. replace it in the `mac=` line below
+You'll also need to grab the Bluetooth address of the D21 printer. I only have one so I cant say if the address varies. replace it in the `mac=` line below.
+Images are 384 pixels wide, height can vary. This will also scale them if they are the wrong size. 
 
 basic setup:
 ```bash
@@ -57,7 +58,7 @@ The image is:
 ## The protocol, in brief
 
 Full ai generated details, byte tables, and the annotated capture trace are in
-**`app-discovery.txt`** — this is just the summary.
+**`app-discovery.txt`** — this is just the ai summary.
 
 - **Transport**: Classic Bluetooth SPP over RFCOMM (not BLE — the app also
   has unrelated BLE scanning code elsewhere, which is a red herring for
