@@ -1,0 +1,449 @@
+NADA-PRINT / ZHUHAIJIUYIN PRINTER — BLUETOOTH PROTOCOL DISCOVERY NOTES
+=======================================================================
+Goal: reverse-engineer the Bluetooth protocol used by this app well enough
+to reimplement a Python client that can talk to the label printer directly.
+
+Sources used:
+  - jadx-decompiled app sources under sources/com/zhuhaijiuyin/printer/...
+  - HCI snoop capture: bluetooth/logs/btsnoop_hci.log.last (read with tshark)
+    (bluetooth/logs/btsnoop_hci.log, the non ".last" file, has NO ACL/RFCOMM
+    data at all — just bare HCI commands/events, no completed connection —
+    so it is not useful; ".last" is the capture that matters)
+
+Tooling notes:
+  - `tshark -r btsnoop_hci.log.last -q -z io,phs`  → protocol hierarchy stats
+  - `tshark -r <file> -Y btspp -T fields -e frame.number -e frame.p2p_dir \
+        -e btspp.data`  → extract the actual application payloads
+  - `-Y btsdp -V` → dump the SDP service record (verbose)
+  - `frame.p2p_dir`: 0 = Sent (phone → printer), 1 = Rcvd (printer → phone)
+
+
+1. TRANSPORT: CLASSIC BLUETOOTH SPP / RFCOMM — NOT BLE
+-------------------------------------------------------
+Despite the app also containing BLE scanning code elsewhere (unrelated /
+scan-related packages), the actual printer link in this capture is
+**classic Bluetooth BR/EDR using RFCOMM (Serial Port Profile)**, not
+BLE GATT. Exhaustive grep of the decompiled sources found ZERO uses of
+BluetoothGatt / connectGatt / BluetoothGattCallback / writeCharacteristic
+anywhere in the app. There are also no BLE service/characteristic UUIDs
+anywhere in the code.
+
+Confirmed by tshark protocol hierarchy of btsnoop_hci.log.last:
+    bthci_acl → btl2cap → btsdp                  (2 frames — SDP lookup)
+    bthci_acl → btl2cap → btrfcomm → btspp        (15 frames — actual data)
+
+Device identity seen in the capture:
+  - Phone (central):   04:00:6e:b4:98:fd  "Pixel 9axum"
+  - Printer (peripheral): d5:e7:26:97:b9:0a  name "D21"
+    ("D21" matches one of the printer model strings found in the decompiled
+    model registry com/zhuhaijiuyin/printer/util/h0.java: N20, N12, N12A,
+    N12C, D20, D20A, D21, D21A, N80, D80, D80W, N40, N40A, N40C, N21, N15)
+
+SDP service record returned by the printer (tshark -Y btsdp -V):
+  - Service Class ID:        Serial Port (0x1101)
+  - Protocol:                L2CAP -> RFCOMM, RFCOMM Channel = 1
+  - Bluetooth Profile:       Serial Port, version 1.2
+  - Service Name:            "JL_SPP"   (JL = likely "Jieli", a very common
+                              cheap BT-audio/BT-serial chipset vendor used
+                              in Chinese consumer electronics — consistent
+                              with a small thermal label printer)
+
+RFCOMM/SPP UUID used by the app's own (apparently otherwise-unused / dead)
+classic-Bluetooth helper class u6/C4283a.java:
+    UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")   (standard SPP)
+
+
+2. CONNECTION SEQUENCE (as captured)
+-------------------------------------
+Frame#  t(s)    dir  Event
+340-351 8.7-9.9      unrelated LE background scanning activity (noise)
+352     9.911   sent Create Connection (classic BR/EDR, to d5:e7:26:97:b9:0a)
+353-354 9.9-10.5 rcvd Command Status / Connect Complete
+355-364          Read Remote Version/Features, L2CAP feature probe
+395     10.637  sent Authentication Requested
+397     10.642  rcvd Link Key Request        (device already bonded/paired —
+398     10.642  sent Link Key Request Reply   no PIN entry, reuses stored key)
+400     10.650  rcvd Authentication Complete
+401-403          Set Connection Encryption → Encryption Change (link now encrypted)
+404     10.667  sent L2CAP Connection Request (RFCOMM PSM, SCID 0x0041)
+406-412          L2CAP Connect/Configure Response — Success (DCID 0x0043)
+413     10.689  sent RFCOMM SABM Channel=0        (open the RFCOMM mux control channel)
+415     10.694  rcvd RFCOMM UA  Channel=0
+416     10.695  sent RFCOMM UIH ch0->1 MPX_CTRL DLC Parameter Negotiation (PN)
+418     10.700  rcvd RFCOMM UIH ch0->1 MPX_CTRL PN (response)
+419     10.700  sent RFCOMM SABM Channel=1  (Serial Port)   <-- data channel
+421     10.704  rcvd RFCOMM UA  Channel=1
+422-425          RFCOMM UIH MPX_CTRL Modem Status Command (MSC) both ways
+426...            <application data begins, see section 4>
+...
+462     24.808  rcvd  final application-layer frame (print-complete status)
+518     28.976  sent RFCOMM DISC Channel=1   (app closes the serial channel)
+539     29.390  rcvd HCI Disconnect Complete
+
+Notable: the phone reconfigures its own discoverability / scan / adv state
+(Write Scan Enable, Write Extended Inquiry Response, LE scan/advertising
+toggles) right around the disconnect — this is just the app returning
+Android's Bluetooth adapter/discoverability back to its previous state
+after the print job, not part of the printer protocol itself.
+
+
+3. APPLICATION-LAYER COMMAND FORMAT (from decompiled z6/AbstractC4536b.java)
+-----------------------------------------------------------------------------
+File: sources/z6/AbstractC4536b.java builds all outgoing command byte
+arrays as pre-baked templates that get `.clone()`d and patched per call.
+There is NO checksum/CRC anywhere in this class or anywhere else in the
+decompiled printer-related sources (grepped for "checksum"/"crc"/xor —
+no hits). There are no explicit start/end framing bytes beyond the fixed
+3-byte magic header of each command family.
+
+Three distinct header "families" observed:
+
+  Family A — general query/config commands:
+      bytes: [0x1F, 0x11, 0x05, <opcode>, <optional 1-byte param>]
+
+  Family B — alternate command set (only 2 known members):
+      bytes: [0x1B, 0x4E, 0x06, <opcode>, 0x00, <1-byte param patched at [4]>]
+      NOTE: template literally has a 0x00 placeholder at index 4 which the
+      code overwrites — effectively [0x1B,0x4E,0x06,opcode,param].
+
+  Family C — bitmap/print-data command (only one member):
+      bytes: [0x1D, 0x76, 0x30, 0x00, <w_lo>, <w_hi>, <h_lo>, <h_hi>, <raster data...>]
+      - w_lo/w_hi = little-endian 16-bit "bytes per row" = ceil(pixel_width/8)
+        (NOT pixel width directly — multiply by 8 to get pixel width)
+      - h_lo/h_hi = little-endian 16-bit row count (pixel height)
+      - raster data = 1-bit-per-pixel monochrome bitmap, MSB-first per byte,
+        row-major, produced by InstructionHelper.a(bitmap) using luma
+        threshold 128 with weights R*0.2126 + G*0.7152 + B*0.0722
+        (bit=1 means "print/black" pixel, i.e. luma < 128)
+      - optionally each bitmap can be run through a **native compressor**
+        InstructionHelper.b() -> native method nCompress() (implemented in
+        libinstruction.so, NOT decompiled — it's a native .so, would need
+        objdump/Ghidra/frida on the actual .so file to recover the exact
+        algorithm). When compression is used, code chunks the raw raster
+        into ≤4096-byte pieces, native-compresses each piece, and prefixes
+        each compressed piece with a 3-byte little-endian length before
+        concatenating onto the header. (See exact Java in section 6.)
+
+Full opcode table (byte value at header index 3, decoded from the Java
+constant-pool cross-references C2638a.fXXXXX / ab.j.fXXXXX which jadx
+resolved to hardcoded integers):
+
+  Family A [0x1F,0x11,0x05, OP, ...]:
+    OP=0x02 (2)   b(copies)      -> param byte = copies, clamped to 1..4
+    OP=0x07 (7)   h()            -> no param (query)
+    OP=0x08 (8)   e()            -> no param (query)
+    OP=0x09 (9)   k()            -> no param (query)
+    OP=0x0E (14)  j()            -> no param (query)
+    OP=0x11 (17)  i()            -> no param (query)
+    OP=0x12 (18)  g()            -> no param (query)
+    OP=0x13 (19)  n()            -> no param (query)
+    OP=0x16 (22)  f()            -> no param (query)
+    OP=0x2F (47)  a()            -> no param  ** sent right before a print
+                                      job starts — almost certainly
+                                      "begin print" / "prepare to print" **
+    OP=0x35 (53)  c(bool)        -> param byte = 0/1 flag
+
+  Family B [0x1B,0x4E,0x06, OP, 0x00...]:
+    OP=0x07 (7)   m(byte)        -> param byte at index 4 (caller-supplied)
+    OP=0x0A (10)  l(byte)        -> param byte at index 4 (caller-supplied)
+                                      (observed value 0x00 in capture —
+                                      possibly "page index" or "label index")
+
+  Family C:
+    d(bitmap, compress:boolean)  -> the print-data packet (section above)
+
+Function names a()..n() are the decompiled method names in AbstractC4536b
+(single-letter, obfuscated) — no semantic names survived decompilation for
+most of them. Their real meaning is inferred from capture context in
+section 5 below (best-effort; NOT verified against vendor docs).
+
+
+4. RESPONSE FRAME FORMAT
+--------------------------
+Every frame received FROM the printer in the capture follows this shape:
+
+    [0x1C] [field_id: 1 byte] [payload: 0..N bytes] [0x0D]
+
+i.e. a fixed 0x1C start byte, a 1-byte field/opcode id, a variable-length
+payload, and a trailing 0x0D ("\r", carriage return) as a line terminator.
+This looks like a lightweight binary/ASCII hybrid line protocol layered on
+top of RFCOMM. No length field, no checksum — purely a start marker + a
+single non-\r-and-non-start-byte-safe terminator. (Caveat: because the
+payload is un-length-prefixed, this protocol assumes 0x0D and 0x1C never
+appear as raw payload bytes; a robust python parser should still frame on
+the 0x0D terminator but keep an eye out for this edge case with binary
+payloads.)
+
+Response field_id values seen and their captured payload/meaning guess:
+
+    field_id 0x03 (3)   payload [0xA8]      = 168      (raw sensor? unknown)
+    field_id 0x04 (4)   payload [0x5A]      = 90       (looks like battery %)
+    field_id 0x05 (5)   payload [0x98]      = 152      (raw sensor? unknown)
+    field_id 0x06 (6)   payload [0x89]      = 137      (raw sensor? unknown)
+    field_id 0x07 (7)   payload [0x01,0x00,0x02]        (looks like a
+                                                          firmware version
+                                                          "1.0.2")
+    field_id 0x08 (8)   payload ASCII "N006E2656BZ1100"  (looks like a
+                                                          device serial
+                                                          number / hardware
+                                                          ID string, 15 chars)
+    field_id 0x09 (9)   payload [0x00]      = 0         (boolean flag —
+                                                          cover/paper/ready?)
+    field_id 0x0F (15)  payload [0x0C]      = 12        (received ~10s after
+                                                          the print-data
+                                                          packet was sent —
+                                                          almost certainly a
+                                                          "print complete /
+                                                          status" event)
+    field_id 0x38 (56)  payload (none)                  (received
+                                                          immediately after
+                                                          command a() —
+                                                          looks like a bare
+                                                          ACK for the
+                                                          "begin print" cmd)
+
+IMPORTANT CAVEAT: the response field_id numbering does NOT appear to be a
+simple mirror of the request opcode numbering (e.g. querying opcode 0x08
+via command family A does not necessarily produce a field_id=0x08
+response — see the annotated trace in section 5, where a batch of 5
+queries [0x08,0x0E,0x12,0x11,0x13] produced responses with field_ids
+[0x04,0x09,0x05,0x06,0x03] instead). Two plausible explanations, needs
+more captures to confirm:
+  (a) The printer replies to a "give me status" style query by dumping
+      several status fields using its OWN internal field numbering,
+      independent of which specific opcode(s) were asked for, OR
+  (b) request/response opcodes ARE mirrored 1:1 but responses can arrive
+      out of send-order / delayed (the k() request opcode=0x09 sent very
+      early does line up with a field_id=0x09 response that arrives much
+      later, and h() opcode=0x07 does line up immediately with a
+      field_id=0x07 response — so partial evidence supports mirroring too).
+  RECOMMENDATION: when building the Python client, send ONE command at a
+  time (no batching) and log elapsed-time-correlated responses to
+  disambiguate this definitively, rather than trusting this single
+  capture's batched requests.
+
+
+5. FULL ANNOTATED SESSION TRACE (application layer only)
+-----------------------------------------------------------
+(dir: → = phone sent to printer, ← = printer sent to phone)
+
+t=10.712  →  1F 11 05 09                          k()  (query, opcode 9)
+t=10.713  →  1F 11 05 07                          h()  (query, opcode 7)
+t=10.727  ←  1C 08 "N006E2656BZ1100" 0D            field 8: serial number string
+t=10.827  ←  1C 07 01 00 02 0D                     field 7: [1,0,2] (fw version?)
+t=11.212  →  1F110508 1F11050E 1F110512 1F110511 1F110513
+              = e()(8) j()(14) g()(18) i()(17) n()(19)   batched status query
+t=11.261  ←  1C 04 5A 0D                          field 4: 90     (battery %?)
+t=11.363  ←  1C 09 00 0D                          field 9: 0      (flag)
+t=11.466  ←  1C 05 98 0D                          field 5: 152
+t=11.566  ←  1C 06 89 0D                          field 6: 137
+t=11.647  ←  1C 03 A8 0D                          field 3: 168
+   [ ~2.4s gap here — likely user tapping "Print" in the UI ]
+t=14.093  →  1F 11 05 2F                          a()  (opcode 0x2F — "begin print")
+t=14.316  ←  1C 38 0D                             field 0x38: ACK, no payload
+t=14.331  →  1B4E060A00 1F11050202 1F1105350 1
+              = l(0)(fam B, opcode 0x0A, param=0x00)
+                b(2)  (fam A, opcode 0x02, param=2  -> copies = 2)
+                c(true) (fam A, opcode 0x35, param=1 -> some flag = true)
+t=14.463  →  1D 76 30 00 30 00 ED 01 <363 bytes of raster data>
+              = print-data packet. header decodes as:
+                  bytes-per-row = 0x0030 = 48   -> pixel width = 48*8 = 384 px
+                  row count     = 0x01ED = 493  -> 493 px tall
+                  (raw/uncompressed size would be 48*493 = 23,664 bytes;
+                   actual payload is only 363 bytes, i.e. ~65x smaller —
+                   this label's raster data was clearly run through the
+                   native nCompress() before sending, consistent with
+                   mostly-blank/whitespace label content and the many
+                   long "ff…" / "00…" runs visible in the raw hex, which
+                   is exactly what a byte-oriented RLE compressor would
+                   collapse well)
+   [ ~10.3s gap — printer is physically printing/feeding ]
+t=24.808  ←  1C 0F 0C 0D                          field 0x0F: 12  (print
+                                                    complete/status event)
+   [ connection idles ~4s, then app tears down the RFCOMM channel ]
+t=28.976  →  RFCOMM DISC Channel=1                (app-initiated disconnect)
+
+
+6. NATIVE COMPRESSION — libinstruction.so (nCompress) — SOLVED: it's LZO1X
+----------------------------------------------------------------------------
+File: sources/com/zhuhaijiuyin/printer/bluetooth/instruction/InstructionHelper.java
+
+    static { System.loadLibrary("instruction"); }
+    public static byte[] a(Bitmap bitmap) { ... }      // 1bpp rasterizer (fully understood, see section 3)
+    public static byte[] b(byte[] bArr) { return nCompress(bArr); }
+    private static native byte[] nCompress(byte[] bArr);
+
+The .so IS present in this repo:
+    resources/config.armeabi_v7a.apk/lib/armeabi-v7a/libinstruction.so
+    (ELF32 ARM, NOT stripped, has debug_info — built with NDK r29-beta3)
+
+`nm -D` on it reveals it statically links **miniLZO** and nCompress is a
+thin JNI wrapper directly around it:
+
+    Java_com_zhuhaijiuyin_printer_bluetooth_instruction_InstructionHelper_nCompress
+    lzo1x_1_compress        <- this is what nCompress() calls
+    lzo1x_decompress
+    lzo1x_decompress_safe
+    lzo_adler32, lzo_memcpy, lzo_version, ... (standard miniLZO internals)
+
+So `nCompress(bArr)` == `lzo1x_1_compress(bArr)` (standard LZO1X-1, RAW —
+i.e. NOT the "lzo.compress()-with-header" format, just the bare compressed
+stream with no length header, matching how AbstractC4536b.d() manually
+prepends its OWN 3-byte little-endian length prefix per chunk instead of
+relying on any built-in LZO header).
+
+CONFIRMED END-TO-END against the actual capture (frame 458, the one
+print-data packet in the trace) using Python's `python-lzo` package
+(`pip install python-lzo`, wraps liblzo2 — fully wire-compatible with
+miniLZO's lzo1x_1_compress/decompress since they implement the same
+public LZO1X format):
+
+    import lzo
+    frame = bytes.fromhex(...)              # the full 1D 76 30 ... packet
+    w_bytes = frame[4] | (frame[5] << 8)     # 0x30 -> 48 bytes/row
+    h       = frame[6] | (frame[7] << 8)     # 0x01ED -> 493 rows
+    data = frame[8:]                          # chunked/compressed payload
+    pos = 0
+    raw = bytearray()
+    remaining = w_bytes * h                  # total uncompressed size = 23664
+    while pos < len(data):
+        ln = data[pos] | (data[pos+1]<<8) | (data[pos+2]<<16)   # 3-byte LE length
+        pos += 3
+        comp = data[pos:pos+ln]
+        pos += ln
+        this_raw = min(4096, remaining)       # matches AbstractC4536b's 4096-byte chunking
+        raw += lzo.decompress(comp, False, this_raw)   # header=False, buflen=this_raw
+        remaining -= this_raw
+
+  Result: ALL 6 chunks (sizes 4096,4096,4096,4096,4096,3184 — exactly the
+  4096-byte chunking predicted from reading AbstractC4536b.d()'s Java code)
+  decompressed cleanly with `lzo.decompress(comp, header=False, buflen=N)`,
+  total reconstructed raw raster = exactly 23,664 bytes = 48 bytes/row *
+  493 rows, as expected. Rendering the reconstructed 1bpp raster as an
+  image shows a plain solid black rectangle with a white margin — i.e.
+  this test print job was simply printing a filled black box (very
+  compressible, explaining the ~65x compression ratio seen in section 5).
+  This is 100% conclusive proof the header/chunk-framing/compression model
+  in this document is exactly correct.
+
+PRACTICAL IMPLICATION FOR THE PYTHON CLIENT: no native-code reverse
+engineering or emulation is needed at all. Just:
+    pip install python-lzo
+and compress each ≤4096-byte raw-raster chunk with
+    lzo.compress(chunk, 1, False)      # level=1 (~lzo1x_1), header=False
+then prepend the resulting length as a 3-byte little-endian integer per
+chunk, exactly mirroring AbstractC4536b.d()'s Java loop. (Sending
+uncompressed data, per the original fallback plan below, is no longer
+necessary but remains a good first-pass sanity check since it's simpler
+code with one less moving part.)
+
+  Fallback / simplicity option still available: AbstractC4536b.d() takes a
+  boolean to skip compression entirely — when False, the packet is just
+  [header(8 bytes)][raw 1bpp raster bytes] with no chunk-length framing at
+  all. Useful as a simpler first implementation if you want to defer
+  wiring up python-lzo.
+
+
+7. NAMED MODEL / DEVICE INFO regsitry (for reference)
+--------------------------------------------------------
+File: sources/com/zhuhaijiuyin/printer/util/h0.java — singleton
+implementing isSupport(model) / getPrinterSpecification(model). Model
+strings recognized by the app: N20, N12, N12A, N12C, D20, D20A, D21, D21A,
+N80, D80, D80W, N40, N40A, N40C, N21, N15. The capture's printer was a D21.
+One decoded spec construction seen: `new w6.m(model, 0.125f, 100.0f, ..., 203)`
+i.e. dot pitch 0.125mm ⇒ ~203 DPI, consistent with a 48mm-wide 384-dot
+thermal label printer (0.125mm * 384 dots ≈ 48mm), matching this capture's
+raster width of 384px exactly. getPrinterSpecification()'s full switch
+body failed to decompile ("Method not decompiled" in jadx output) so the
+D21's exact numeric spec entry couldn't be extracted directly, but the
+384px-wide raster in the capture is strong independent confirmation of a
+48mm label width class for this specific model.
+
+
+8. WHAT'S MISSING / COULD NOT BE RECOVERED FROM DECOMPILED SOURCES
+-----------------------------------------------------------------------
+The concrete Bluetooth I/O + frame-parsing "glue" class that:
+  - actually opens the RFCOMM socket (BluetoothSocket / createRfcommSocketToServiceRecord)
+  - calls AbstractC4536b's builders and writes the resulting bytes to the socket
+  - parses incoming 0x1C...0x0D frames and turns them into the
+    PrinterEventDispatcher events (ConnectEvent/PowerEvent/PrintProgress/etc)
+is NOT present in this decompiled tree as valid Java — jadx explicitly
+failed ("Method not decompiled") on at least 2 methods in this exact code
+path (u6/C4283a.java's connect-thread run(), and h0.java's
+getPrinterSpecification()), and no concrete subclass of the abstract
+printer-manager class w6/i.java exists anywhere in the tree (verified by
+exhaustive grep). This is why this document leans on the packet capture
+as the primary source of truth for wire-level behavior, cross-referenced
+against the AbstractC4536b command-builder constants where they matched.
+
+
+9. PLAN FOR A PYTHON RE-IMPLEMENTATION
+------------------------------------------
+Step 1 — Transport:
+  Use a plain Linux RFCOMM socket (no BLE libraries needed):
+      import socket
+      sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+      sock.connect((printer_mac, 1))   # channel 1, from SDP record ("JL_SPP")
+  (PyBluez's `bluetooth.BluetoothSocket(bluetooth.RFCOMM)` is an equivalent
+  higher-level wrapper if preferred; but the printer's SDP record already
+  hardcodes channel 1, so an explicit SDP lookup can likely be skipped and
+  channel 1 hardcoded, with SDP browsing only as a fallback/verification.)
+  The device must already be paired/bonded at the OS level (bluetoothctl
+  pair + trust) before connect() will succeed without a PIN prompt, matching
+  what the capture shows (Link Key Request / Reply — no fresh pairing UI).
+
+Step 2 — Command layer:
+  Reimplement AbstractC4536b's byte templates directly in Python (section 3
+  table above) as small helper functions: cmd_query(opcode), cmd_begin_print(),
+  cmd_set_copies(n), cmd_set_flag(opcode, bool), cmd_family_b(opcode, param),
+  cmd_print_data(bitmap_1bpp_bytes, width_bytes, height).
+
+Step 3 — Response parsing:
+  A simple reader loop that accumulates bytes from the socket, splits on
+  0x0D, and for each frame expects `frame[0]==0x1C`, `field_id=frame[1]`,
+  `payload=frame[2:]`. Dispatch by field_id per the table in section 4 (to
+  be refined/confirmed with additional one-command-at-a-time captures).
+
+Step 4 — Image conversion:
+  Reimplement InstructionHelper.a() in Python/Pillow: convert to luma via
+  L = 0.2126R + 0.7152G + 0.0722B, threshold <128 → black, pack 8
+  pixels/row into each output byte MSB-first, row-major. This is a direct,
+  exact port (no reverse-engineering risk — full source was available).
+
+Step 5 — Compression:
+  Use `python-lzo` (`lzo.compress(chunk, 1, False)`) chunked at 4096 bytes
+  with a 3-byte little-endian length prefix per chunk — this is a fully
+  solved, verified-against-capture 1:1 match for the app's native
+  nCompress()/miniLZO usage (see section 6). No need to reverse-engineer
+  or emulate the native .so at all. Start with uncompressed payloads first
+  only if you want the simplest possible first end-to-end smoke test.
+
+Step 6 — Validate against captures:
+  Re-run captures (adb bugreport / btsnoop_hci.log via Developer Options
+  "Enable Bluetooth HCI snoop log") while manually driving the Python
+  client, and diff against this document's byte sequences to confirm
+  compatibility, especially to nail down the ambiguous response field_id
+  mapping flagged in section 4.
+
+
+10. OPEN QUESTIONS FOR FURTHER CAPTURES
+-------------------------------------------
+  - Does field_id in responses mirror the request opcode 1:1, or is it an
+    independent status-field numbering? (see section 4 caveat)
+  - What do field_ids 0x03, 0x05, 0x06 actually represent? (raw sensor
+    values 168/152/137 — voltage? temperature? head resistance?)
+  - What triggers field_id 0x09 (currently only seen = 0)? Possibly
+    cover-open / paper-out boolean.
+  - Confirm meaning of a() (opcode 0x2F) as "begin print" and l()/m()
+    (family B, opcodes 0x0A/0x07) — only l(0) was observed; capture a
+    print with different copy counts / darkness settings / multi-page
+    jobs to see family B and c()/b() params vary.
+  - Capture a full print with a non-blank/non-repetitive image (the one
+    capture we have is a trivial solid-black-box test print, which is
+    great for confirming framing/compression but doesn't stress-test
+    realistic label content) — mainly to confirm multi-chunk behavior
+    with less-compressible data and rule out any edge cases in the 3-byte
+    length framing near chunk boundaries.
+  - Capture a paper-out or cover-open state change while connected to see
+    which field_id fires and confirm against the decompiled PowerEvent/
+    CoverEvent/PaperEvent semantics in com/zhuhaijiuyin/printer/printer/a.java.
