@@ -24,6 +24,11 @@ python3 image_print.py mac=AA:BB:CC:DD:EE:FF image=testimage.jpg
 
 ## Usage
 
+This has a basic GUI mode
+after installingthe needed libraries above, you can just run 
+`python image_print.py` 
+to access the UI. You'll still need the printer's bluetooth MAC though. 
+
 ### `image_print.py` — print any image
 
 ```bash

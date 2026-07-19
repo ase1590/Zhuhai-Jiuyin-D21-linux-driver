@@ -3,39 +3,27 @@
 image_print.py -- print an arbitrary image on the D21 label printer over
 classic Bluetooth SPP/RFCOMM.
 
-The image is scaled to fit the printer's fixed dot width, dithered down to
-1-bit monochrome, packed into the printer's raster format, LZO-compressed
-in chunks, wrapped in the same packet framing the app uses, and sent
-through the same connect/begin-print/setup/image/complete handshake
-verified working in test_image_only.py.
-
-See app-discovery.txt for the full protocol writeup this is based on.
-
-Usage:
+CLI mode (pass image=... args):
     python3 image_print.py image=/path/to/file.png
     python3 image_print.py image=/path/to/file.png copies=2
     python3 image_print.py image=/path/to/file.png dither=false mac=D5:E7:26:97:B9:0A
     python3 image_print.py image=/path/to/file.png width=384
 
-Recognized key=value arguments (all optional except image):
-    image     path to the image file to print (required)
-    mac       printer Bluetooth MAC address (default: D5:E7:26:97:B9:0A)
-    copies    number of copies, 1-4 (default: 1)
-    width     printer dot width in pixels (default: 384 -- D21/48mm)
-    dither    "true"/"false" -- Floyd-Steinberg dither vs plain threshold
-              (default: true)
-    flag      "true"/"false" -- passed to the c() setup command, meaning
-              unconfirmed from the capture (observed as True) (default: true)
+GUI mode (no arguments):
+    python3 image_print.py
 """
 
 import socket
 import sys
+import threading
 import time
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
 
 import bluetooth
 import lzo
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageTk
 
 # --- printer / protocol constants ------------------------------------------
 
@@ -246,23 +234,9 @@ def send_all(sock, data: bytes):
     return sent
 
 
-# --- main --------------------------------------------------------------------
+# --- CLI printing ------------------------------------------------------------
 
-def main():
-    args = parse_args(sys.argv[1:])
-
-    image_path = args.get("image")
-    if not image_path:
-        print(__doc__)
-        print("[!] Missing required argument: image=/path/to/file.png")
-        sys.exit(1)
-
-    mac = args.get("mac", DEFAULT_MAC)
-    copies = int(args.get("copies", "1"))
-    width = int(args.get("width", str(DEFAULT_PRINTER_WIDTH_PX)))
-    dither = parse_bool(args.get("dither"), True)
-    flag = parse_bool(args.get("flag"), True)
-
+def cli_print(image_path, mac, copies, width, dither, flag):
     print(f"[*] Loading and preparing image: {image_path}")
     raw, width_bytes, height = load_and_prepare_image(image_path, width, dither=dither)
     print(f"[+] Prepared raster: {width}px wide ({width_bytes} bytes/row) x {height}px tall "
@@ -289,7 +263,7 @@ def main():
     try:
         print("[*] Sending begin-print command a() (0x1F 0x11 0x05 0x2F)...")
         send_all(sock, cmd_a())
-        drain(sock, 1.0)  # expect: field 0x38 ACK
+        drain(sock, 1.0)
 
         print(f"[*] Sending setup commands: l(page=0), b(copies={copies}), c(flag={flag})...")
         send_all(sock, cmd_l(0) + cmd_b(copies) + cmd_c(flag))
@@ -298,10 +272,415 @@ def main():
         print(f"[*] Sending image command ({len(image_command)} bytes)...")
         send_all(sock, image_command)
         print("[+] Sent. Waiting up to 20s for print-complete status (field 0x0F)...")
-        drain(sock, 20.0)  # capture showed ~10s between send and completion event
+        drain(sock, 20.0)
     finally:
         sock.close()
         print("[*] Done")
+
+
+# --- GUI ----------------------------------------------------------------------
+
+COLORS = {
+    "bg":         "#1e1e2e",
+    "bg_light":   "#313244",
+    "bg_surface": "#45475a",
+    "fg":         "#cdd6f4",
+    "fg_dim":     "#a6adc8",
+    "accent":     "#89b4fa",
+    "accent_dim": "#74c7ec",
+    "green":      "#a6e3a1",
+    "red":        "#f38ba8",
+    "yellow":     "#f9e2af",
+    "border":     "#585b70",
+}
+
+
+class PrintApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("D21 Label Printer")
+        self.root.configure(bg=COLORS["bg"])
+        self.root.minsize(700, 620)
+        self.root.geometry("780x680")
+
+        self.image_path = None
+        self.image_preview = None      # PhotoImage kept as ref
+        self.raw_raster = None
+        self.image_command = None
+        self.width_bytes = 0
+        self.height = 0
+        self.connected_sock = None
+        self.printing = False
+
+        self._build_ui()
+
+    # ---- UI construction ---------------------------------------------------
+
+    def _build_ui(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+
+        style.configure(".", background=COLORS["bg"], foreground=COLORS["fg"],
+                        borderwidth=0, focuscolor=COLORS["accent"])
+        style.configure("TFrame", background=COLORS["bg"])
+        style.configure("TLabel", background=COLORS["bg"], foreground=COLORS["fg"])
+        style.configure("Dim.TLabel", foreground=COLORS["fg_dim"])
+        style.configure("Header.TLabel", font=("monospace", 13, "bold"),
+                        foreground=COLORS["accent"])
+        style.configure("Section.TLabel", font=("monospace", 10, "bold"),
+                        foreground=COLORS["yellow"])
+        style.configure("Status.TLabel", font=("monospace", 9),
+                        foreground=COLORS["green"], background=COLORS["bg_light"])
+
+        style.configure("TButton", font=("monospace", 10, "bold"), padding=(12, 6),
+                        background=COLORS["bg_surface"], foreground=COLORS["fg"])
+        style.map("TButton",
+                  background=[("active", COLORS["accent"]), ("disabled", COLORS["bg_surface"])],
+                  foreground=[("active", COLORS["bg"]), ("disabled", COLORS["border"])])
+
+        style.configure("Accent.TButton", background=COLORS["accent"],
+                        foreground=COLORS["bg"])
+        style.map("Accent.TButton",
+                  background=[("active", COLORS["accent_dim"]), ("disabled", COLORS["bg_surface"])],
+                  foreground=[("active", COLORS["bg"]), ("disabled", COLORS["border"])])
+
+        style.configure("Green.TButton", background=COLORS["green"],
+                        foreground=COLORS["bg"])
+        style.map("Green.TButton",
+                  background=[("active", "#89d88e"), ("disabled", COLORS["bg_surface"])],
+                  foreground=[("active", COLORS["bg"]), ("disabled", COLORS["border"])])
+
+        style.configure("Red.TButton", background=COLORS["red"],
+                        foreground=COLORS["bg"])
+        style.map("Red.TButton",
+                  background=[("active", "#e06d8e"), ("disabled", COLORS["bg_surface"])],
+                  foreground=[("active", COLORS["bg"]), ("disabled", COLORS["border"])])
+
+        style.configure("TCheckbutton", background=COLORS["bg"],
+                        foreground=COLORS["fg"], indicatorcolor=COLORS["bg_surface"])
+        style.map("TRadiobutton", background=[("active", COLORS["bg"])])
+
+        style.configure("TEntry", fieldbackground=COLORS["bg_surface"],
+                        foreground=COLORS["fg"], insertcolor=COLORS["fg"])
+
+        style.configure("Horizontal.TScale", background=COLORS["bg"],
+                        troughcolor=COLORS["bg_surface"])
+
+        style.configure("TSpinbox", fieldbackground=COLORS["bg_surface"],
+                        foreground=COLORS["fg"])
+
+        # ---- header ----
+        hdr = ttk.Frame(self.root)
+        hdr.pack(fill="x", padx=16, pady=(14, 4))
+        ttk.Label(hdr, text="D21 Label Printer", style="Header.TLabel").pack(side="left")
+        self.status_label = ttk.Label(hdr, text="disconnected", style="Dim.TLabel")
+        self.status_label.pack(side="right")
+
+        sep = tk.Frame(self.root, height=1, bg=COLORS["border"])
+        sep.pack(fill="x", padx=16, pady=(2, 10))
+
+        # ---- main body (left controls + right preview) ----
+        body = ttk.Frame(self.root)
+        body.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        body.columnconfigure(0, weight=0, minsize=240)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        left = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew")
+
+        # -- left: image file --
+        ttk.Label(left, text="IMAGE", style="Section.TLabel").pack(anchor="w")
+        file_row = ttk.Frame(left)
+        file_row.pack(fill="x", pady=(4, 0))
+        self.file_var = tk.StringVar(value="No file selected")
+        ttk.Label(file_row, textvariable=self.file_var, style="Dim.TLabel",
+                  wraplength=220).pack(side="left", fill="x", expand=True)
+        ttk.Button(file_row, text="Browse", command=self._browse).pack(side="right")
+
+        # -- left: printer settings --
+        ttk.Label(left, text="\nPRINTER", style="Section.TLabel").pack(anchor="w")
+
+        mac_row = ttk.Frame(left)
+        mac_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(mac_row, text="MAC").pack(side="left")
+        self.mac_var = tk.StringVar(value=DEFAULT_MAC)
+        mac_entry = ttk.Entry(mac_row, textvariable=self.mac_var, width=20)
+        mac_entry.pack(side="right")
+
+        self.dither_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(left, text="Floyd-Steinberg dithering",
+                        variable=self.dither_var,
+                        command=self._on_dither_toggle).pack(anchor="w", pady=(6, 0))
+
+        # -- left: raster info --
+        ttk.Label(left, text="\nRASTER", style="Section.TLabel").pack(anchor="w")
+        self.raster_var = tk.StringVar(value="--")
+        ttk.Label(left, textvariable=self.raster_var, style="Dim.TLabel",
+                  wraplength=230).pack(anchor="w", pady=(4, 0))
+
+        # -- left: action buttons --
+        btn_frame = ttk.Frame(left)
+        btn_frame.pack(fill="x", pady=(16, 0))
+
+        self.connect_btn = ttk.Button(btn_frame, text="Connect",
+                                       style="Accent.TButton",
+                                       command=self._connect)
+        self.connect_btn.pack(fill="x", pady=(0, 6))
+
+        self.print_btn = ttk.Button(btn_frame, text="Print",
+                                     style="Green.TButton",
+                                     command=self._print, state="disabled")
+        self.print_btn.pack(fill="x")
+
+        # -- right: image preview --
+        ttk.Label(right, text="PREVIEW", style="Section.TLabel").pack(anchor="w")
+        preview_outer = tk.Frame(right, bg=COLORS["bg_surface"], bd=1, relief="solid")
+        preview_outer.pack(fill="both", expand=True, pady=(6, 0))
+
+        self.preview_canvas = tk.Canvas(preview_outer, bg=COLORS["bg_light"],
+                                        highlightthickness=0)
+        self.preview_canvas.pack(fill="both", expand=True, padx=2, pady=2)
+        self.preview_canvas.bind("<Configure>", self._resize_preview)
+
+        # ---- bottom: log area ----
+        log_frame = ttk.Frame(self.root)
+        log_frame.pack(fill="both", padx=16, pady=(0, 12), expand=False)
+
+        ttk.Label(log_frame, text="LOG", style="Section.TLabel").pack(anchor="w")
+        self.log_text = tk.Text(log_frame, height=7, bg=COLORS["bg_light"],
+                                fg=COLORS["fg_dim"], insertbackground=COLORS["fg"],
+                                font=("monospace", 9), relief="solid", bd=1,
+                                highlightthickness=0, wrap="word", state="disabled")
+        scrollbar = ttk.Scrollbar(log_frame, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+        self.log_text.pack(side="left", fill="both", expand=True, pady=(4, 0))
+        scrollbar.pack(side="right", fill="y", pady=(4, 0))
+
+    # ---- logging helper ----------------------------------------------------
+
+    def _log(self, msg):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _set_status(self, text, color=None):
+        self.status_label.configure(text=text)
+        if color:
+            self.status_label.configure(foreground=color)
+
+    # ---- image loading & preview -------------------------------------------
+
+    def _browse(self):
+        path = filedialog.askopenfilename(
+            title="Select image",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tiff"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self.image_path = path
+        self.file_var.set(path.split("/")[-1])
+        self._log(f"Selected: {path}")
+        self._prepare_image()
+
+    def _on_dither_toggle(self):
+        if self.image_path:
+            self._prepare_image()
+
+    def _prepare_image(self):
+        if not self.image_path:
+            return
+        try:
+            w = DEFAULT_PRINTER_WIDTH_PX
+            d = self.dither_var.get()
+            self.raw_raster, self.width_bytes, self.height = load_and_prepare_image(
+                self.image_path, w, dither=d
+            )
+            self.image_command = build_image_command(
+                self.raw_raster, self.width_bytes, self.height
+            )
+            ratio = len(self.raw_raster) / max(1, len(self.image_command))
+            info = (f"{w}px x {self.height}px  |  "
+                    f"{len(self.raw_raster)} raw bytes  |  "
+                    f"{len(self.image_command)} compressed ({ratio:.1f}x)")
+            self.raster_var.set(info)
+            self._log(f"Prepared: {self.height}px tall, {len(self.image_command)} bytes")
+
+            # rebuild preview from the converted 1-bit raster
+            raw_arr = np.frombuffer(self.raw_raster, dtype=np.uint8)
+            raw_2d = raw_arr.reshape(self.height, self.width_bytes)
+            unpacked = np.unpackbits(raw_2d, axis=-1)
+            arr = unpacked[:, :w]  # trim padding bytes beyond target width
+            # raster bit=1 means ink (dark), invert to display: 0=white, 255=black
+            gray = np.where(arr, 0, 255).astype(np.uint8)
+            self._preview_original = Image.fromarray(gray, mode="L")
+            self._apply_preview_sizing()
+        except Exception as e:
+            self._log(f"Error preparing image: {e}")
+            messagebox.showerror("Image Error", str(e))
+
+    def _apply_preview_sizing(self):
+        img = getattr(self, "_preview_original", None)
+        if img is None:
+            return
+        cw = self.preview_canvas.winfo_width()
+        ch = self.preview_canvas.winfo_height()
+        if cw < 2 or ch < 2:
+            cw, ch = 400, 300
+
+        iw, ih = img.size
+        scale = min(cw / iw, ch / ih, 1.0)
+        new_w = max(1, int(iw * scale))
+        new_h = max(1, int(ih * scale))
+
+        resized = img.resize((new_w, new_h), Image.LANCZOS)
+        self.image_preview = ImageTk.PhotoImage(resized)
+
+        self.preview_canvas.delete("all")
+        self.preview_canvas.create_image(cw // 2, ch // 2,
+                                          image=self.image_preview, anchor="center")
+
+    def _resize_preview(self, _event):
+        self._apply_preview_sizing()
+
+    # ---- bluetooth connect / print -----------------------------------------
+
+    def _connect(self):
+        if self.connected_sock:
+            self._disconnect()
+            return
+
+        mac = self.mac_var.get().strip()
+        if not mac:
+            messagebox.showwarning("Missing MAC", "Enter a printer MAC address.")
+            return
+
+        self._set_status("connecting...", COLORS["yellow"])
+        self._log(f"Connecting to {mac}...")
+        self.connect_btn.configure(state="disabled")
+
+        def _do_connect():
+            try:
+                services = bluetooth.find_service(uuid=BLUETOOTH_UUID, address=mac)
+                if not services:
+                    channel = 1
+                    self.root.after(0, lambda: self._log("No SDP service found, using channel 1"))
+                else:
+                    channel = services[0]["port"]
+                    self.root.after(0, lambda c=channel: self._log(f"SPP on channel {c}"))
+
+                sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
+                sock.connect((mac, channel))
+                self.connected_sock = sock
+                self.root.after(0, self._on_connected)
+            except Exception as e:
+                self.root.after(0, lambda: self._on_connect_error(str(e)))
+
+        threading.Thread(target=_do_connect, daemon=True).start()
+
+    def _on_connected(self):
+        self._set_status("connected", COLORS["green"])
+        self._log("Connected!")
+        self.connect_btn.configure(text="Disconnect", style="Red.TButton", state="normal")
+        self.print_btn.configure(state="normal" if self.image_command else "disabled")
+
+    def _on_connect_error(self, msg):
+        self._set_status("connection failed", COLORS["red"])
+        self._log(f"Connection failed: {msg}")
+        self.connect_btn.configure(state="normal")
+        messagebox.showerror("Connection Error", msg)
+
+    def _disconnect(self):
+        if self.connected_sock:
+            try:
+                self.connected_sock.close()
+            except Exception:
+                pass
+            self.connected_sock = None
+        self._set_status("disconnected", COLORS["fg_dim"])
+        self.connect_btn.configure(text="Connect", style="Accent.TButton", state="normal")
+        self.print_btn.configure(state="disabled")
+        self._log("Disconnected")
+
+    def _print(self):
+        if self.printing or not self.connected_sock:
+            return
+        if not self.image_command:
+            messagebox.showwarning("No Image", "Select and prepare an image first.")
+            return
+
+        self.printing = True
+        self.print_btn.configure(state="disabled")
+        self.connect_btn.configure(state="disabled")
+        self._set_status("printing...", COLORS["yellow"])
+
+        cmd = self.image_command
+
+        def _do_print():
+            sock = self.connected_sock
+            try:
+                self.root.after(0, lambda: self._log("Sending begin-print..."))
+                send_all(sock, cmd_a())
+                drain(sock, 1.0)
+
+                self.root.after(0, lambda: self._log("Setup: copies=1, flag=true"))
+                send_all(sock, cmd_l(0) + cmd_b(1) + cmd_c(True))
+                drain(sock, 1.0)
+
+                self.root.after(0, lambda: self._log(f"Sending image ({len(cmd)} bytes)..."))
+                send_all(sock, cmd)
+                self.root.after(0, lambda: self._log("Waiting for print-complete..."))
+                drain(sock, 20.0)
+
+                self.root.after(0, self._on_print_done)
+            except Exception as e:
+                self.root.after(0, lambda: self._on_print_error(str(e)))
+
+        threading.Thread(target=_do_print, daemon=True).start()
+
+    def _on_print_done(self):
+        self.printing = False
+        self._set_status("connected", COLORS["green"])
+        self._log("Print complete!")
+        self.connect_btn.configure(state="normal")
+        self.print_btn.configure(state="normal")
+
+    def _on_print_error(self, msg):
+        self.printing = False
+        self._set_status("print error", COLORS["red"])
+        self._log(f"Print error: {msg}")
+        self.connect_btn.configure(state="normal")
+        self.print_btn.configure(state="normal" if self.connected_sock else "disabled")
+        messagebox.showerror("Print Error", msg)
+
+
+# --- CLI entry point ---------------------------------------------------------
+
+def main():
+    args = parse_args(sys.argv[1:])
+
+    image_path = args.get("image")
+    if not image_path:
+        # launch GUI
+        root = tk.Tk()
+        PrintApp(root)
+        root.mainloop()
+        return
+
+    mac = args.get("mac", DEFAULT_MAC)
+    copies = int(args.get("copies", "1"))
+    width = int(args.get("width", str(DEFAULT_PRINTER_WIDTH_PX)))
+    dither = parse_bool(args.get("dither"), True)
+    flag = parse_bool(args.get("flag"), True)
+
+    cli_print(image_path, mac, copies, width, dither, flag)
 
 
 if __name__ == "__main__":
